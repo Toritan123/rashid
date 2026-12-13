@@ -61,10 +61,13 @@ int main(void) {
             "addsd %%xmm4, %%xmm2\n\t addsd %%xmm4, %%xmm3\n\t"
             "andnpd %%xmm2, %%xmm3\n\t"
             "addsd %%xmm3, %%xmm4\n\t"
-            "movsd %%xmm3, 8(%1)\n\t movsd %%xmm4, 16(%1)"
+            "movsd %%xmm3, 8(%1)\n\t movsd %%xmm4, 16(%1)\n\t"
+            "movupd %%xmm3, 80(%1)"               // both lanes, as they are in memory
             : : "r"(in), "r"(out) : "xmm2", "xmm3", "xmm4", "memory");
         h = mixd(h, out[1]);
         h = mixd(h, out[2]);
+        h = mixd(h, out[10]);
+        h = mixd(h, out[11]);
 
         // More registers than there are places to keep them, so some are
         // given up and must then be read from memory.

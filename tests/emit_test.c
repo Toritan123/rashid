@@ -132,6 +132,8 @@ int main(void) {
     check("b .+36",                  a64_b(9));
     check("b .-8",                   a64_b(-2));
     check("nop",                     A64_NOP);
+    check("br x15",                  a64_br(15));
+    check("cbz x15, .+12",           a64_cbz_x(15, 3));
     check("ldr q0, [x19, #208]",     a64_ldr_q(0, 19, 208));
     check("str q1, [x9]",            a64_str_q(1, 9, 0));
     check("and v0.16b, v0.16b, v1.16b", a64_vop(VOP_AND, 0, 0, 1));

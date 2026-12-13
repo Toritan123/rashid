@@ -49,7 +49,8 @@ def main():
     print(f"{'work':<8}{'guest instr':>14}{'native':>10}{'rashid':>10}"
           f"{'ratio':>8}{'compute':>9}{'M instr/s':>11}")
     for w, n in (("int", 6_000_000), ("mem", 6_000_000), ("flt", 6_000_000),
-                 ("hash", 6_000_000), ("thunk", 2_000_000)):
+                 ("hash", 6_000_000), ("call", 600_000), ("goto", 6_000_000),
+                 ("thunk", 2_000_000)):
         x = best([BIN, "-n", "0", B, w, str(n)])
         ic = guest_instructions([B, w, str(n)])
         r = best([B, w, str(n)]) if live else 0

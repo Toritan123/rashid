@@ -31,6 +31,12 @@ check() {   # prints "agree", "disagree" or "crashed"
         # shellcheck disable=SC2086
         out=$(./rashid -J -n 0 $g 2>&1 >/dev/null)
         if printf '%s' "$out" | grep -q "disagree"; then echo disagree; return; fi
+        # Both engines faulting in the same place counts as agreeing, which
+        # is right for the guests that fault on purpose and hid an
+        # unimplemented instruction in a benchmark. The benchmarks must not.
+        case $g in tests/bench.x86*)
+            printf '%s' "$out" | grep -q "^fault:" && { echo disagree; return; } ;;
+        esac
         # Judged by the crash reporter, not the exit status: a guest may
         # legitimately exit with 255.
         printf '%s' "$out" | grep -q "rashid: host SIG" && crashed=yes
@@ -40,11 +46,21 @@ check() {   # prints "agree", "disagree" or "crashed"
     # instructions compiled code says it ran.
     # Stopping only after the loop has finished would not do, so the count it
     # stopped at has to be close to the budget.
-    out=$(./rashid -j -n 100000 tests/bench.x86 int 10000000 2>&1 >/dev/null)
-    n=$(printf '%s' "$out" | sed -n 's/.*guest state (\([0-9]*\) instructions).*/\1/p')
-    if ! printf '%s' "$out" | grep -q "budget exhausted" || [ "${n:-0}" -gt 101000 ]; then
-        echo disagree; return
-    fi
+    for w in "int 10000000" "call 1000000" "goto 100000000"; do
+        # shellcheck disable=SC2086
+        out=$(./rashid -j -n 100000 tests/bench.x86 $w 2>&1 >/dev/null)
+        n=$(printf '%s' "$out" | sed -n 's/.*guest state (\([0-9]*\) instructions).*/\1/p')
+        if ! printf '%s' "$out" | grep -q "budget exhausted" || [ "${n:-0}" -gt 101000 ]; then
+            echo disagree; return
+        fi
+    done
+    # An indirect exit that does not check whose block a slot holds is
+    # only wrong when two addresses share a slot, so that is made to happen.
+    for w in "call 2000" "goto 20000"; do
+        # shellcheck disable=SC2086
+        out=$(RASHID_JIT_CACHE_BITS=3 ./rashid -J -n 0 tests/bench.x86 $w 2>&1 >/dev/null)
+        if printf '%s' "$out" | grep -qE "disagree|^fault:"; then echo disagree; return; fi
+    done
     # Nor can it see native calls, which it leaves to the interpreter because
     # they cannot be run twice. What guests that make them print, compiled
     # and checked, has to be what the hardware printed.
@@ -197,6 +213,22 @@ mutate "native call made under -J too" \
   's{if \(c->jit_check \|\| rsd_stub_index}{if (rsd_stub_index}' src/cpu.c
 mutate "native call leaves for the stub again" \
   's{    run_import\(c\);\n    return c->rip;}{    run_import(c);\n    return target;}' src/cpu.c
+# exits to addresses known only when they happen
+mutate "indirect exit enters without comparing" \
+  's{    int miss = b->n;\n    put\(b, a64_bcond\(A64_NE, 0\)\);}{    int miss = b->n;\n    put(b, A64_NOP);}; s{        b->out\[miss\] = a64_bcond\(A64_NE, b->n - miss\);\n}{}'
+mutate "indirect exit ignores the limit" \
+  's{        b->out\[over\] = a64_bcond\(A64_CS, b->n - over\);\n}{        b->out[over] = A64_NOP;\n}'
+mutate "long nop one byte short" \
+  's{    if \(mod == 1\) n \+= 1;}{    if (mod == 1) n += 0;}'
+# SSE4.1
+mutate "blendvpd takes the source where the mask is clear" \
+  's{    put\(b, a64_bic\(A64_X1, A64_X1, A64_X6\)\);\n        put\(b, a64_and\(A64_X4, A64_X4, A64_X6\)\);}{    put(b, a64_and(A64_X1, A64_X1, A64_X6));\n        put(b, a64_bic(A64_X4, A64_X4, A64_X6));}'
+mutate "blendvpd masks the high lane with the low" \
+  's{put\(b, a64_asr_imm\(A64_X7, A64_X7, 63, false\)\);}{put(b, a64_asr_imm(A64_X7, A64_X6, 63, false));}'
+mutate "false 32-bit cmov keeps the top half" \
+  's{        if \(o->size == 4\) put\(b, a64_mov_w\(A64_X3, A64_X3\)\);\n        put\(b, a64_str\(A64_X3, CPU, off_r\(o->reg\)\)\);\n        return;}{        put(b, a64_str(A64_X3, CPU, off_r(o->reg)));\n        return;}'
+mutate "cmov condition inverted" \
+  's{put\(b, a64_csel\(A64_X3, A64_X2, A64_X1, \(o->cc & 1\) \? A64_EQ : A64_NE\)\);}{put(b, a64_csel(A64_X3, A64_X2, A64_X1, (o->cc & 1) ? A64_NE : A64_EQ));}'
 mutate "setcc inverted" \
   's{o->cc = op2 & 0xF;}{o->cc = (op2 & 0xF) ^ 1;}'
 

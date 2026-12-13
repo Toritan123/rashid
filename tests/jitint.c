@@ -299,6 +299,35 @@ __attribute__((noinline)) static unsigned long narrow_stores(unsigned long h) {
     return h;
 }
 
+// cmov, at both widths, with the condition true and false, from a register
+// and from memory. A 32-bit cmov writes its destination either way, so a
+// false one still clears the top half of the register: the interpreter
+// once left it alone, and the hardware does not.
+__attribute__((noinline)) static unsigned long cmovs(unsigned long h) {
+    static const long v[] = { -3, 0, 1, 7, 0x7fffffff, -0x80000000L, 0x100000000L };
+    static long mem[1];
+    const int nv = sizeof v / sizeof *v;
+    for (int i = 0; i < nv; i++)
+    for (int j = 0; j < nv; j++) {
+        unsigned long r[4];
+        mem[0] = v[j] ^ 0x5555;
+        __asm__ volatile(
+            "movabsq $0xffffffff00000001, %%rax\n\t movq %%rax, %%rcx\n\t"
+            "movq %%rax, %%rdx\n\t movq %%rax, %%rsi\n\t"
+            "cmpq %5, %4\n\t"
+            "cmovll %k6, %%eax\n\t"            // 32-bit, register
+            "cmovgq %6, %%rcx\n\t"             // 64-bit, register
+            "cmovgel (%7), %%edx\n\t"          // 32-bit, memory
+            "cmovleq (%7), %%rsi\n\t"          // 64-bit, memory
+            "movq %%rax, %0\n\t movq %%rcx, %1\n\t movq %%rdx, %2\n\t movq %%rsi, %3"
+            : "=m"(r[0]), "=m"(r[1]), "=m"(r[2]), "=m"(r[3])
+            : "r"(v[i]), "r"(v[j]), "r"(v[i] * 31 + v[j]), "r"(mem)
+            : "rax", "rcx", "rdx", "rsi", "cc", "memory");
+        for (int k = 0; k < 4; k++) h = mix(h, r[k]);
+    }
+    return h;
+}
+
 int main(void) {
     unsigned long h = 0xcbf29ce484222325UL;
     h = bytes(h);
@@ -308,6 +337,7 @@ int main(void) {
     h = shifts(h);
     h = muls(h);
     h = narrow_stores(h);
+    h = cmovs(h);
     for (int i = 0; i < 64; i++) h = mix(h, ub[i] ^ ((unsigned long)(unsigned char)sb[i] << 8));
     printf("checksum=%016lx\n", h);
     return (int)(h & 0x7f);

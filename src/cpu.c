@@ -931,6 +931,29 @@ static bool sse_exec(rsd_cpu *c, dec *d, uint8_t op2, uint64_t start) {
         return true;
     }
 
+    // ---- SSE4.1 variable blends, with xmm0 as the implicit mask ----
+    // Apple's toolchain targets penryn by default, so ordinary x86_64 macOS
+    // code may use SSE4.1. clang chose blendvpd for the branchless select in
+    // tests/bench.c's flt loop once code elsewhere in the file changed.
+    case 0x38: {
+        uint8_t op3 = fetch8(d);
+        if (d->mand != 0x66 || (op3 != 0x10 && op3 != 0x14 && op3 != 0x15)) return false;
+        reg = modrm(d, &rm);
+        fixup_rip(d, &rm);
+        c->rip = dec_rip(d);
+        xrd(c, &rm, &b);
+        a = c->xmm[reg];
+        rsd_xmm m = c->xmm[0];
+        if (op3 == 0x15)                                       // blendvpd
+            for (int i = 0; i < 2; i++)  { if (m.q[i] >> 63) a.q[i] = b.q[i]; }
+        else if (op3 == 0x14)                                  // blendvps
+            for (int i = 0; i < 4; i++)  { if (m.d[i] >> 31) a.d[i] = b.d[i]; }
+        else                                                   // pblendvb
+            for (int i = 0; i < 16; i++) { if (m.b[i] & 0x80) a.b[i] = b.b[i]; }
+        c->xmm[reg] = a;
+        return true;
+    }
+
     // ---- bitwise: 128 bits regardless of the prefix ----
     case 0x54: case 0x55: case 0x56: case 0x57:   // and/andn/or/xor ps,pd
     case 0xDB: case 0xEB: case 0xEF: {            // pand/por/pxor
@@ -1663,8 +1686,14 @@ static void step(rsd_cpu *c) {
             return;
         }
         if (op2 >= 0x40 && op2 <= 0x4F) {                                  // cmovcc
+            // The destination is written either way: a 32-bit cmov whose
+            // condition is false still clears the top half of the register,
+            // as any 32-bit write does. This had been skipped, and the
+            // hardware disagreed. The source is read either way too, so a
+            // bad memory operand faults whatever the condition.
             reg = modrm(&d, &rm); fixup_rip(&d, &rm); ADVANCE();
-            if (cond(c, op2 & 0xF)) setreg(c, reg, rd(c, &rm, sz, d.has_rex), sz);
+            uint64_t v = rd(c, &rm, sz, d.has_rex);
+            setreg(c, reg, cond(c, op2 & 0xF) ? v : getreg(c, reg, sz), sz);
             return;
         }
         if (op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC || op2 == 0xAD) {    // shld/shrd
@@ -1903,7 +1932,12 @@ static bool run_block(rsd_cpu *c, void *body) {
 
 
 // Under -J a chained run is replayed and compared as a whole, so it is kept
-// short enough for the write log to hold it.
+// short enough for the write log to hold it. And not every run is chained:
+// the longer a run, the more chance a wrong value is overwritten before the
+// comparison at its end, which is how a swapped andnpd went unnoticed once
+// returns chained too. About half the runs are one block, compared as soon
+// as it ends; the rest exercise the chaining itself. Which is which is
+// scrambled, so a loop that alternates between two blocks gets both.
 #define CHECK_CHAIN 128
 
 void rsd_cpu_run(rsd_cpu *c, uint64_t budget) {
@@ -1915,8 +1949,11 @@ void rsd_cpu_run(rsd_cpu *c, uint64_t budget) {
             void *body = rsd_jit_lookup(c->jit, c, c->rip);
             if (body) {
                 c->jit->executed++;
-                if (c->jit_check)
-                    c->jit_limit = c->icount + CHECK_CHAIN < limit ? c->icount + CHECK_CHAIN : limit;
+                if (c->jit_check) {
+                    uint64_t run = ((c->jit->executed * 0x9E3779B97F4A7C15ull) >> 63)
+                                   ? CHECK_CHAIN : 1;
+                    c->jit_limit = c->icount + run < limit ? c->icount + run : limit;
+                }
                 if (!run_block(c, body)) break;
                 if (budget && c->icount >= budget) {
                     c->fault = "instruction budget exhausted";

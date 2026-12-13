@@ -69,6 +69,8 @@ typedef struct {
     // and zero means none. See the SSE section.
     int8_t    xc[16], xowner[8];
     int       xnext;
+    const struct rsd_jit_entry *cache;   // looked up in line by indirect exits
+    int       cache_bits;
 } buf;
 
 static void put(buf *b, uint32_t insn) {
@@ -171,10 +173,10 @@ static void put_chain(buf *b, uint64_t target) {
 // anything else end the block and the interpreter carries on.
 
 // Pseudo-opcodes for operations that have no ALU row of their own.
-enum { OP_INC = 0x100, OP_DEC = 0x101 };
+enum { OP_INC = 0x100, OP_DEC = 0x101, OP_BLENDVPD = 0x3815 };
 
 enum { K_RR = 1, K_RI, K_RM, K_MR, K_MI, K_LEA, K_PUSH, K_POP, K_NOP, K_SSE,
-       K_MOVX, K_SHIFT, K_IMUL, K_SETCC,
+       K_MOVX, K_SHIFT, K_IMUL, K_SETCC, K_CMOV,
        K_JCC, K_JMP, K_CALL, K_RET, K_CALLM, K_JMPM };
 
 typedef struct {
@@ -243,6 +245,10 @@ static bool decode_sse(const uint8_t *p, int *n, uint8_t rex, uint8_t mand,
     case 0xDB: case 0xEB: case 0xEF:             // pand / por / pxor
         if (mand != 0x66) return false;
         break;
+    case 0x38:                                   // 66 0f 38 15: blendvpd
+        if (mand != 0x66 || p[*n] != 0x15) return false;
+        (*n)++;
+        break;
     case 0x51: case 0x58: case 0x59: case 0x5C:
     case 0x5D: case 0x5E: case 0x5F:             // scalar arithmetic
     case 0xC2:                                   // cmps[sd]
@@ -256,7 +262,7 @@ static bool decode_sse(const uint8_t *p, int *n, uint8_t rex, uint8_t mand,
     uint8_t m = p[(*n)++];
     o->kind = K_SSE;
     o->mand = mand;
-    o->op2 = op2;
+    o->op2 = (op2 == 0x38) ? OP_BLENDVPD : op2;
     o->isize = (rex & 8) ? 8 : 4;
     o->xreg = ((m >> 3) & 7) | ((rex & 4) ? 8 : 0);
     if ((m >> 6) == 3) o->xsrc = (m & 7) | ((rex & 1) ? 8 : 0);
@@ -265,10 +271,35 @@ static bool decode_sse(const uint8_t *p, int *n, uint8_t rex, uint8_t mand,
     return true;
 }
 
+// The long nops compilers pad loops with carry any number of 0x66 prefixes
+// and often a cs override, none of which mean anything there. Returns the
+// length of one, or 0.
+static int long_nop(const uint8_t *p) {
+    int n = 0;
+    while (p[n] == 0x66 && n < 14) n++;
+    if (p[n] == 0x2E) n++;
+    if ((p[n] & 0xF0) == 0x40) n++;
+    if (n == 0 || p[n] != 0x0F || p[n + 1] != 0x1F) return 0;
+    uint8_t m = p[n + 2];
+    n += 3;
+    int mod = m >> 6;
+    if (mod != 3 && (m & 7) == 4) n++;                     // sib
+    if (mod == 1) n += 1;
+    else if (mod == 2 || (mod == 0 && (m & 7) == 5)) n += 4;
+    return n;
+}
+
 static int decode(const uint8_t *p, uint64_t rip, insn *o) {
     memset(o, 0, sizeof *o);
     int n = 0;
     uint8_t rex = 0, mand = 0;
+    if ((n = long_nop(p)) > 0 && n <= 15) {
+        o->kind = K_NOP;
+        o->len = n;
+        o->next = rip + (uint64_t)n;
+        return n;
+    }
+    n = 0;
     // A 66/F2/F3 prefix selects an SSE instruction; on anything else it is an
     // operand-size or rep prefix, which the compiler does not handle.
     if (p[n] == 0x66 || p[n] == 0xF2 || p[n] == 0xF3) mand = p[n++];
@@ -417,6 +448,14 @@ static int decode(const uint8_t *p, uint64_t rip, insn *o) {
             o->reg = ((m >> 3) & 7) | ((rex & 4) ? 8 : 0);
             if ((m >> 6) == 3) o->src = (m & 7) | ((rex & 1) ? 8 : 0);
             else               modrm_mem(p, &n, rex, m, o);
+        } else if (op2 >= 0x40 && op2 <= 0x4F) {    // cmovcc r, r/m
+            if (mand) return 0;
+            o->kind = K_CMOV;
+            o->cc = op2 & 0xF;
+            m = p[n++];
+            o->reg = ((m >> 3) & 7) | ((rex & 4) ? 8 : 0);
+            if ((m >> 6) == 3) o->src = (m & 7) | ((rex & 1) ? 8 : 0);
+            else               modrm_mem(p, &n, rex, m, o);
         } else if (op2 >= 0x90 && op2 <= 0x9F) {    // setcc r/m8
             if (mand) return 0;
             o->kind = K_SETCC;
@@ -524,7 +563,7 @@ static uint32_t flags_written(const insn *o) {
 }
 
 static uint32_t flags_read(const insn *o) {
-    return (o->kind == K_JCC || o->kind == K_SETCC) ? cc_reads(o->cc) : 0;
+    return (o->kind == K_JCC || o->kind == K_SETCC || o->kind == K_CMOV) ? cc_reads(o->cc) : 0;
 }
 
 static void flag_liveness(insn *v, int n) {
@@ -995,6 +1034,41 @@ static void put_sse(buf *b, const insn *o, uint64_t rip) {
         return;
     }
 
+    case OP_BLENDVPD: {
+        // Each 64-bit lane comes from the source where xmm0's lane has its
+        // top bit set. An arithmetic shift turns that bit into a mask. xmm0
+        // is read from memory, which is always current.
+        if (o->mem) {
+            put_set_rip(b, rip);
+            put_ea(b, o);
+            put(b, a64_add_imm(A64_X2, CPU, off_tmp(0)));
+            put(b, a64_mov(A64_X0, CPU));
+            put_call(b, rsd_i_ld128);
+            put_fault_check(b);
+            put(b, a64_ldr(A64_X4, CPU, off_tmp(0)));
+            put(b, a64_ldr(A64_X5, CPU, off_tmp(1)));
+        } else {
+            put(b, a64_ldr(A64_X4, CPU, off_xmm(o->xsrc)));
+            put(b, a64_ldr(A64_X5, CPU, off_xmm(o->xsrc) + 8));
+        }
+        put(b, a64_ldr(A64_X6, CPU, off_xmm(0)));
+        put(b, a64_ldr(A64_X7, CPU, off_xmm(0) + 8));
+        put(b, a64_ldr(A64_X1, CPU, dst));
+        put(b, a64_ldr(A64_X2, CPU, dst + 8));
+        put(b, a64_asr_imm(A64_X6, A64_X6, 63, false));
+        put(b, a64_asr_imm(A64_X7, A64_X7, 63, false));
+        put(b, a64_bic(A64_X1, A64_X1, A64_X6));
+        put(b, a64_and(A64_X4, A64_X4, A64_X6));
+        put(b, a64_orr(A64_X1, A64_X1, A64_X4));
+        put(b, a64_bic(A64_X2, A64_X2, A64_X7));
+        put(b, a64_and(A64_X5, A64_X5, A64_X7));
+        put(b, a64_orr(A64_X2, A64_X2, A64_X5));
+        put(b, a64_str(A64_X1, CPU, dst));
+        put(b, a64_str(A64_X2, CPU, dst + 8));
+        xc_set_gpr(b, o->xreg, A64_X1);
+        return;
+    }
+
     case 0x51: case 0x58: case 0x59: case 0x5C:
     case 0x5D: case 0x5E: case 0x5F: {                  // scalar arithmetic
         put_fsrc(b, o, rip, dbl);
@@ -1126,6 +1200,41 @@ static void put_sse(buf *b, const insn *o, uint64_t rip) {
     b->full = true;
 }
 
+// Leave for an address only known when it happens, in x0 - a ret, or a jump
+// or call through a register or memory. The dispatcher's own table is looked
+// up here, in line, the same way it does it: the address hashed to a slot,
+// the slot's tag compared, and, if a block is there, a branch into it.
+// Otherwise, or past the chaining limit, the block returns to the
+// dispatcher as before.
+static void put_indirect(buf *b) {
+    put(b, a64_ldr(A64_X9, CPU, OFF_ICOUNT));
+    put(b, a64_ldr(A64_X10, CPU, OFF_LIMIT));
+    put(b, a64_pop(A64_X30));
+    put(b, a64_subs_zr(A64_X9, A64_X10, false));
+    int over = b->n;
+    put(b, a64_bcond(A64_CS, 0));
+    put_imm(b, A64_X11, 0x9E3779B97F4A7C15ull);             // slot_of(), in line
+    put(b, a64_mul(A64_X12, A64_X0, A64_X11));
+    put(b, a64_lsr_imm(A64_X12, A64_X12, 64 - b->cache_bits, false));
+    put_imm(b, A64_X13, (uint64_t)(uintptr_t)b->cache);
+    put(b, a64_add_shift(A64_X13, A64_X13, A64_X12, 4));    // 24-byte entries
+    put(b, a64_add_shift(A64_X13, A64_X13, A64_X12, 3));
+    put(b, a64_ldr(A64_X14, A64_X13, (uint32_t)offsetof(struct rsd_jit_entry, tag)));
+    put(b, a64_subs_zr(A64_X14, A64_X0, false));
+    int miss = b->n;
+    put(b, a64_bcond(A64_NE, 0));
+    put(b, a64_ldr(A64_X15, A64_X13, (uint32_t)offsetof(struct rsd_jit_entry, code)));
+    int none = b->n;
+    put(b, a64_cbz_x(A64_X15, 0));                          // declined there
+    put(b, a64_br(A64_X15));
+    if (!b->full) {
+        b->out[over] = a64_bcond(A64_CS, b->n - over);
+        b->out[miss] = a64_bcond(A64_NE, b->n - miss);
+        b->out[none] = a64_cbz_x(A64_X15, b->n - none);
+    }
+    put(b, a64_ret());
+}
+
 // Leave for the address in x0, reached through memory. If it is one of
 // rashid's import stubs the native call is made here, and the block leaves
 // for wherever that returns to.
@@ -1134,7 +1243,7 @@ static void put_import_exit(buf *b) {
     put(b, a64_mov(A64_X0, CPU));
     put_call(b, rsd_i_import);
     put_fault_check(b);
-    put_leave(b);
+    put_indirect(b);
 }
 
 static void put_insn(buf *b, const insn *o, uint64_t rip) {
@@ -1236,6 +1345,24 @@ static void put_insn(buf *b, const insn *o, uint64_t rip) {
                             : a64_mul_w(A64_X3, A64_X1, A64_X2));
         put(b, a64_str(A64_X3, CPU, off_r(o->reg)));
         put_flags(b, o, rsd_i_flags_logic, o->size);
+        return;
+
+    case K_CMOV:
+        // Both operands are read and the destination written whatever the
+        // condition, which is what makes a false 32-bit cmov clear the top.
+        if (o->mem) {
+            put_set_rip(b, rip);
+            put_ea(b, o);
+            put_load(b, o->size);
+            put(b, a64_mov(A64_X2, A64_X0));
+        } else {
+            put(b, a64_ldr(A64_X2, CPU, off_r(o->src)));
+        }
+        put_cond_even(b, o->cc);                // clobbers x0, x9, x10 only
+        put(b, a64_ldr(A64_X1, CPU, off_r(o->reg)));
+        put(b, a64_csel(A64_X3, A64_X2, A64_X1, (o->cc & 1) ? A64_EQ : A64_NE));
+        if (o->size == 4) put(b, a64_mov_w(A64_X3, A64_X3));
+        put(b, a64_str(A64_X3, CPU, off_r(o->reg)));
         return;
 
     case K_SETCC:
@@ -1357,7 +1484,7 @@ static void put_insn(buf *b, const insn *o, uint64_t rip) {
         put(b, a64_add_imm(A64_X1, A64_X1, 8));
         put(b, a64_str(A64_X1, CPU, off_r(4)));
         put(b, a64_ldr(A64_X0, CPU, off_tmp(0)));
-        put_leave(b);
+        put_indirect(b);
         return;
 
     case K_CALLM:
@@ -1402,7 +1529,20 @@ int rsd_jit_init(rsd_jit *j) {
         fprintf(stderr, "rashid: rsd_cpu layout is out of reach of the jit\n");
         return -1;
     }
+    // Indirect exits look entries up in line, assuming this layout.
+    if (sizeof(struct rsd_jit_entry) != 24 || offsetof(struct rsd_jit_entry, tag) != 0 ||
+        offsetof(struct rsd_jit_entry, code) != 8) {
+        fprintf(stderr, "rashid: jit cache entry layout is not what compiled code expects\n");
+        return -1;
+    }
     j->cache_bits = CACHE_BITS;
+    // Smaller, for tests: with a handful of slots, addresses share them, and
+    // an indirect exit that entered a slot without checking whose it is
+    // would enter the wrong block.
+    if (getenv("RASHID_JIT_CACHE_BITS")) {
+        int bits = atoi(getenv("RASHID_JIT_CACHE_BITS"));
+        if (bits >= 1 && bits <= CACHE_BITS) j->cache_bits = bits;
+    }
     j->cache = calloc((size_t)1 << CACHE_BITS, sizeof *j->cache);
     if (!j->cache) return -1;
     if (getenv("RASHID_JIT_PROFILE")) j->prof = calloc(PROF_MAX, sizeof *j->prof);
@@ -1504,7 +1644,8 @@ void *rsd_jit_lookup(rsd_jit *j, rsd_cpu *c, uint64_t rip) {
     buf b;
     for (;;) {
         flag_liveness(v, count);
-        b = (buf){ .out = words, .n = 0, .max = MAX_BLOCK - 24, .check = c->jit_check };
+        b = (buf){ .out = words, .n = 0, .max = MAX_BLOCK - 24, .check = c->jit_check,
+                   .cache = j->cache, .cache_bits = j->cache_bits };
         put(&b, a64_push(A64_X30));
         put(&b, a64_ldr(A64_X9, CPU, OFF_ICOUNT));
         put(&b, a64_add_imm(A64_X9, A64_X9, (uint32_t)count));

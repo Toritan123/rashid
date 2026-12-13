@@ -472,6 +472,8 @@ one.
 
 `rashid -j` compiles basic blocks instead of interpreting them; `-J` does the
 same and replays every block through the interpreter before believing it.
+This table was measured at 9e23a7a on a quiet machine; changes since are
+given below as ratios measured side by side.
 
 ```
 work      native   interp      jit  jit/interp  jit vs native
@@ -826,17 +828,66 @@ native calls compiled, and compares what it prints with the hardware.
 native call made twice under -J and one made and then made again by the
 interpreter — neither of which any register or memory comparison sees.
 
+#### Returns and jumps through registers
+
+A `ret`, or a jump or call through a register or memory, still returned to
+the dispatcher every time. It now looks the dispatcher's own table up in
+line — the address hashed to a slot, the slot's tag compared, and a branch
+into the block if there is one. Two benchmarks were added to measure it:
+`call`, a recursive function, and `goto`, a threaded interpreter whose
+handlers end by jumping through a table, so that its loop has no exit to an
+address known in advance. Side by side with the previous commit, `call` ran
+in 43% of the time and `goto` in 18%.
+
+Most of `call`'s gain was not the lookup. Its first measurement improved by
+6%, and the profile showed every call still falling into the interpreter at
+a padding nop clang puts before loops: `66 66 66 66 2e 0f 1f 84 00 …`, four
+operand-size prefixes and a cs override on a long nop. The decoder now
+accepts those. And `goto` was compiled to a `cmov`, which the compiler did
+not handle, so it does now.
+
+**A 32-bit `cmov` whose condition is false still writes its destination.**
+Like every 32-bit write in 64-bit mode it clears the top half of the
+register; the interpreter had skipped the write altogether. Checked against
+the hardware, the register came out `0000000000000001` there and
+`ffffffff00000001` here. `tests/jitint.c` now has cmov at both widths, true
+and false, from registers and memory, and the old interpreter fails it.
+
+**Apple's toolchain targets SSE4.1.** clang's default x86_64 CPU is `penryn`,
+so ordinary macOS code may contain SSE4.1, and after `bench.c` grew, clang
+chose `blendvpd` for the select in `flt`'s loop. The interpreter did not
+implement it, and `flt` faulted — under -J too, which counted both engines
+faulting in the same place as agreement, so the mutation script raised
+nothing. The variable blends are now in the interpreter, `blendvpd` in the
+compiler, `tests/jitsse.c` tries every combination of mask lanes against the
+hardware, and the mutation script no longer accepts a fault from a
+benchmark.
+
+Chaining through returns also weakened -J. A chained run is compared once,
+at its end, and with returns chained the runs grew long enough for a wrong
+value to be overwritten before anything compared it: the mutation that
+swapped `andnpd`'s operands went unnoticed. Now about half the runs under -J
+are a single block, chosen pseudo-randomly so that a loop alternating
+between two blocks gets both kinds, and the rest still exercise chaining.
+The test also stores the whole result of its `andnpd` now, since the next
+instruction had been overwriting it. And a lookup that skipped comparing
+the slot's tag is only wrong when two addresses share a slot, which with
+4096 slots and a few dozen blocks happened by luck or not at all, so
+`RASHID_JIT_CACHE_BITS` shrinks the table for the mutation script, which
+runs the call-heavy benchmarks with eight slots.
+
 #### What would move it further
 
-General registers in host registers too, `ret` through a return-address
-cache, keeping XMM lanes across chained blocks rather than reloading them in
-each, 16-bit operands and the `0x66` prefix, and the SSE long tail. Each is a
-separate change, because each needs its own mutations.
+General registers in host registers too; keeping XMM lanes across chained
+blocks rather than reloading them in each; 16-bit operands and the `0x66`
+prefix; and the rest of SSE4.1, which is no longer a long tail now that it
+is known to be the compiler's default. Each is a separate change, because
+each needs its own mutations.
 
 #### Checking the checker
 
 A verifier that never fails proves nothing, so `make jit-mutations` breaks
-the compiler fifty-two ways on purpose — an index scale off by one,
+the compiler fifty-nine ways on purpose — an index scale off by one,
 RIP-relative addresses measured from the wrong place, an inverted branch, a
 32-bit add done at 64 bits, a push that forgets to move `rsp`, a `cmp` that
 writes its result, `min` returning the wrong operand on NaN, the `le`
@@ -853,9 +904,11 @@ limit ignored, a block that counts one instruction too many, a chained
 branch that skips the target's prologue, waiting exits sent to the wrong
 block — seven for kept XMM lanes, described above, and three for in-line
 shifts: `shr` made arithmetic, a 32-bit shift done at 64, a shift made in
-line though its flags are read — and two for native calls, described above
-— and requires `-J`, or the comparison with the hardware where `-J` cannot
-see, to catch
+line though its flags are read — two for native calls, two for indirect
+exits (the slot's tag not compared, the limit ignored), a long nop one byte
+short, two for `blendvpd` and two for `cmov`, all described above — and
+requires `-J`, or the comparison with the hardware where `-J` cannot see,
+to catch
 every one.
 
 Getting there turned up these, each a way a passing test was not evidence:

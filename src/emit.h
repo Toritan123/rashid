@@ -340,6 +340,11 @@ static inline uint32_t a64_bcond(int cond, int32_t imm19) {
     return 0x54000000u | (((uint32_t)imm19 & 0x7FFFF) << 5) | (uint32_t)cond;
 }
 
+static inline uint32_t a64_br(int n)  { return 0xD61F0000u | ((uint32_t)n << 5); }
+// cbz Xt, <pc + 4*imm19>
+static inline uint32_t a64_cbz_x(int t, int32_t imm19) {
+    return 0xB4000000u | (((uint32_t)imm19 & 0x7FFFF) << 5) | (uint32_t)t;
+}
 static inline uint32_t a64_blr(int n) { return 0xD63F0000u | ((uint32_t)n << 5); }
 static inline uint32_t a64_ret(void)  { return 0xD65F03C0u; }
 

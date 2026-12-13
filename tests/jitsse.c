@@ -153,6 +153,59 @@ __attribute__((noinline)) static unsigned long predicates(unsigned long h) {
     return h;
 }
 
+// SSE4.1's variable blends, which take their mask from xmm0 without naming
+// it. Apple's toolchain targets penryn, so ordinary code can contain them:
+// clang chose blendvpd for a branchless select in tests/bench.c. Each lane
+// of every mask is tried with its top bit set and clear, and the source is
+// both a register and memory.
+__attribute__((noinline)) static unsigned long blends(unsigned long h) {
+    __attribute__((aligned(16))) static unsigned long dst[2], src[2], mask[2], out[2];
+    static const unsigned long pats[] = {
+        0, ~0UL, 0x8000000000000000UL, 0x7fffffffffffffffUL,
+        0x8000000080008080UL, 0x0000000180000000UL, 0x0123456789abcdefUL, 0xfedcba9876543210UL };
+    const int np = sizeof pats / sizeof *pats;
+    for (int i = 0; i < np; i++)
+    for (int j = 0; j < np; j++) {
+        dst[0] = 0x1111111111111111UL * (unsigned long)(i + 1); dst[1] = ~dst[0];
+        src[0] = 0x2222222222222222UL ^ pats[j];                 src[1] = pats[i] ^ 0x5a5a;
+        mask[0] = pats[i]; mask[1] = pats[j];
+        for (int form = 0; form < 6; form++) {
+            switch (form) {
+            case 0: __asm__ volatile("movdqa (%1), %%xmm0\n\t movdqa (%2), %%xmm1\n\t movdqa (%3), %%xmm2\n\t"
+                                     "blendvpd %%xmm0, %%xmm2, %%xmm1\n\t movdqa %%xmm1, (%0)"
+                                     : : "r"(out), "r"(mask), "r"(dst), "r"(src) : "xmm0", "xmm1", "xmm2", "memory");
+                    break;
+            case 1: __asm__ volatile("movdqa (%1), %%xmm0\n\t movdqa (%2), %%xmm1\n\t"
+                                     "blendvpd %%xmm0, (%3), %%xmm1\n\t movdqa %%xmm1, (%0)"
+                                     : : "r"(out), "r"(mask), "r"(dst), "r"(src) : "xmm0", "xmm1", "memory");
+                    break;
+            case 2: __asm__ volatile("movdqa (%1), %%xmm0\n\t movdqa (%2), %%xmm1\n\t movdqa (%3), %%xmm2\n\t"
+                                     "blendvps %%xmm0, %%xmm2, %%xmm1\n\t movdqa %%xmm1, (%0)"
+                                     : : "r"(out), "r"(mask), "r"(dst), "r"(src) : "xmm0", "xmm1", "xmm2", "memory");
+                    break;
+            case 3: __asm__ volatile("movdqa (%1), %%xmm0\n\t movdqa (%2), %%xmm1\n\t"
+                                     "pblendvb %%xmm0, (%3), %%xmm1\n\t movdqa %%xmm1, (%0)"
+                                     : : "r"(out), "r"(mask), "r"(dst), "r"(src) : "xmm0", "xmm1", "memory");
+                    break;
+            // The blended lane then used as a double in the same block, and
+            // xmm0 itself as the destination.
+            case 4: __asm__ volatile("movdqa (%1), %%xmm0\n\t movdqa (%2), %%xmm1\n\t movdqa (%3), %%xmm2\n\t"
+                                     "addsd %%xmm2, %%xmm1\n\t blendvpd %%xmm0, %%xmm2, %%xmm1\n\t"
+                                     "addsd %%xmm2, %%xmm1\n\t movdqa %%xmm1, (%0)"
+                                     : : "r"(out), "r"(mask), "r"(dst), "r"(src) : "xmm0", "xmm1", "xmm2", "memory");
+                    break;
+            default: __asm__ volatile("movdqa (%1), %%xmm0\n\t movdqa (%3), %%xmm2\n\t"
+                                      "blendvpd %%xmm0, %%xmm2, %%xmm0\n\t movdqa %%xmm0, (%0)"
+                                      : : "r"(out), "r"(mask), "r"(dst), "r"(src) : "xmm0", "xmm2", "memory");
+                    break;
+            }
+            h = mix(h, out[0]);
+            h = mix(h, out[1]);
+        }
+    }
+    return h;
+}
+
 int main(void) {
     unsigned long h = 0xcbf29ce484222325UL;
     h = doubles(h);
@@ -160,6 +213,7 @@ int main(void) {
     h = conversions(h);
     h = packed(h);
     h = predicates(h);
+    h = blends(h);
     printf("checksum=%016lx\n", h);
     return (int)(h & 0x7f);
 }

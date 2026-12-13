@@ -19,9 +19,11 @@
 //   mem    loads and stores, so the permission checks on every access
 //   flt    scalar double, where one guest instruction does more work
 //   hash   shifts, multiplies and byte loads - hashing, decoding, strings
+//   call   calls and returns, which every real program is made of
+//   goto   a threaded interpreter: every jump goes through a register
 //   thunk  crossing into native libSystem, where rashid barely interprets
 //
-// Usage: bench <int|mem|flt|hash|thunk> <iterations>
+// Usage: bench <int|mem|flt|hash|call|goto|thunk> <iterations>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +63,38 @@ static long hash_work(long n) {
     return (long)(h & 0x7fffffff);
 }
 
+// Recursion the compiler cannot flatten: every call returns to an address
+// only known when it happens.
+__attribute__((noinline)) static long fib(long k) {
+    return k < 2 ? k : fib(k - 1) + fib(k - 2);
+}
+
+static long call_work(long n) {
+    long s = 0;
+    for (long i = 0; i < n / 20; i++) s += fib(10 + (i & 1));
+    return s;
+}
+
+// The way interpreters dispatch: each handler ends by jumping through a table
+// to the next, so the loop is made of nothing but indirect jumps. Even the
+// end is chosen through the table, without a branch, so that no exit in the
+// loop goes to an address known in advance.
+static long goto_work(long n) {
+    static const unsigned char prog[16] = { 0, 1, 2, 0, 3, 1, 2, 3, 0, 2, 1, 3, 3, 0, 1, 2 };
+    static void *const op[5] = { &&op_add, &&op_mul, &&op_xor, &&op_shr, &&done };
+    long acc = 1, i = 0, m;
+    if (n <= 0) return 0;
+#define NEXT i++; m = (i - n) >> 63; goto *op[((long)prog[i & 15] & m) | (4 & ~m)]
+    goto *op[prog[0]];
+op_add: acc += i;               NEXT;
+op_mul: acc *= 3;               NEXT;
+op_xor: acc ^= i << 3;          NEXT;
+op_shr: acc = (acc >> 1) + 7;   NEXT;
+#undef NEXT
+done:
+    return acc & 0x7fffffff;
+}
+
 static long thunk_work(long n) {
     static char buf[64];
     long s = 0;
@@ -76,7 +110,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(w, "mem"))   printf("%ld\n", memory_work(n));
     else if (!strcmp(w, "flt"))   printf("%.3f\n", float_work(n));
     else if (!strcmp(w, "hash"))  printf("%ld\n", hash_work(n));
+    else if (!strcmp(w, "call"))  printf("%ld\n", call_work(n));
+    else if (!strcmp(w, "goto"))  printf("%ld\n", goto_work(n));
     else if (!strcmp(w, "thunk")) printf("%ld\n", thunk_work(n));
-    else { fprintf(stderr, "usage: bench <int|mem|flt|hash|thunk> <iterations>\n"); return 2; }
+    else { fprintf(stderr, "usage: bench <int|mem|flt|hash|call|goto|thunk> <iterations>\n"); return 2; }
     return 0;
 }

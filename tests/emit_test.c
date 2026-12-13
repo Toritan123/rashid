@@ -69,6 +69,13 @@ int main(void) {
     check("strh w2, [x1, #6]",       a64_strh(2, 1, 6));
     check("ubfx x3, x2, #8, #8",     a64_ubfx(3, 2, 8, 8));
     check("ubfx x3, x2, #0, #16",    a64_ubfx(3, 2, 0, 16));
+    check("lsl x0, x1, #13",         a64_lsl_imm(0, 1, 13, false));
+    check("lsl w0, w1, #1",          a64_lsl_imm(0, 1, 1, true));
+    check("lsl x0, x1, #63",         a64_lsl_imm(0, 1, 63, false));
+    check("lsr x0, x1, #29",         a64_lsr_imm(0, 1, 29, false));
+    check("lsr w0, w1, #31",         a64_lsr_imm(0, 1, 31, true));
+    check("asr x0, x1, #5",          a64_asr_imm(0, 1, 5, false));
+    check("asr w0, w1, #11",         a64_asr_imm(0, 1, 11, true));
     check("bfi x3, x2, #8, #8",      a64_bfi(3, 2, 8, 8));
     check("sxtb x3, w2",             a64_sxt(3, 2, 8));
     check("sxth x3, w2",             a64_sxt(3, 2, 16));

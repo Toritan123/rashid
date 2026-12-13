@@ -792,6 +792,18 @@ single result overwriting a whole kept double — because none of their
 blocks did those things. `tests/jitlane.c` does each of them in a single
 `asm` statement, against the hardware.
 
+#### Shifts by a constant
+
+`hash` shifts twice per iteration, and each shift called the interpreter's
+routine, which computes every flag a shift sets. A 32- or 64-bit shift by a
+constant whose flags nothing reads is now one `lsl`, `lsr` or `asr`; the W
+forms give a 32-bit shift its truncation and zero-extension for free.
+`hash` ran in 71% of the time it took before, measured side by side on a
+busy machine. Byte shifts stay with the routine, since a byte's count can
+exceed its width, and so do shifts by `cl`: a count of zero must leave even
+the destination untouched, and that is not yet checked against the hardware
+for a 32-bit register.
+
 #### What would move it further
 
 General registers in host registers too, `ret` through a return-address
@@ -802,7 +814,7 @@ separate change, because each needs its own mutations.
 #### Checking the checker
 
 A verifier that never fails proves nothing, so `make jit-mutations` breaks
-the compiler forty-seven ways on purpose — an index scale off by one,
+the compiler fifty ways on purpose — an index scale off by one,
 RIP-relative addresses measured from the wrong place, an inverted branch, a
 32-bit add done at 64 bits, a push that forgets to move `rsp`, a `cmp` that
 writes its result, `min` returning the wrong operand on NaN, the `le`
@@ -817,8 +829,9 @@ inclusive, a region kept after `mprotect`, an in-line store not logged, a
 32-bit in-line load or store made at 64 bits — and four for chaining: the
 limit ignored, a block that counts one instruction too many, a chained
 branch that skips the target's prologue, waiting exits sent to the wrong
-block — and seven for kept XMM lanes, described above — and requires `-J` to
-catch
+block — seven for kept XMM lanes, described above, and three for in-line
+shifts: `shr` made arithmetic, a 32-bit shift done at 64, a shift made in
+line though its flags are read — and requires `-J` to catch
 every one.
 
 Getting there turned up these, each a way a passing test was not evidence:

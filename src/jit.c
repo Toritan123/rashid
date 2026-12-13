@@ -1180,12 +1180,24 @@ static void put_insn(buf *b, const insn *o, uint64_t rip) {
         } else {
             put_rd_reg(b, A64_X1, o, o->reg, o->size);
         }
-        if (o->by_cl) put(b, a64_mov(A64_X2, A64_X5));
-        else          put_imm(b, A64_X2, o->imm & (uint64_t)mask);
-        put(b, a64_mov(A64_X0, CPU));
-        put_imm(b, A64_X3, (uint64_t)o->size);
-        put_imm(b, A64_X4, (uint64_t)o->ext);
-        put_call(b, rsd_i_shift);
+        if (!o->by_cl && o->size != 1 && !o->fneed) {
+            // A constant count and flags nobody reads: one instruction. The
+            // W forms give a 32-bit shift its truncation and zero-extension,
+            // and the count is already known not to be zero. Byte shifts can
+            // count past their width, and stay with the helper.
+            int cnt = (int)(o->imm & (uint64_t)mask);
+            bool w = (o->size == 4);
+            if (o->ext == 5)      put(b, a64_lsr_imm(A64_X0, A64_X1, cnt, w));
+            else if (o->ext == 7) put(b, a64_asr_imm(A64_X0, A64_X1, cnt, w));
+            else                  put(b, a64_lsl_imm(A64_X0, A64_X1, cnt, w));
+        } else {
+            if (o->by_cl) put(b, a64_mov(A64_X2, A64_X5));
+            else          put_imm(b, A64_X2, o->imm & (uint64_t)mask);
+            put(b, a64_mov(A64_X0, CPU));
+            put_imm(b, A64_X3, (uint64_t)o->size);
+            put_imm(b, A64_X4, (uint64_t)o->ext);
+            put_call(b, rsd_i_shift);
+        }
         if (o->mem) {
             put(b, a64_mov(A64_X2, A64_X0));
             put(b, a64_ldr(A64_X1, CPU, off_tmp(0)));

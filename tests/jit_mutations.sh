@@ -173,6 +173,13 @@ mutate "copy leaves the destination's lane" \
   's{    if \(c < 0\) \{ xc_forget\(b, to\); return; \}}{    if (c < 0) return;}'
 mutate "kept lanes not saved across a call" \
   's{    for \(int k = 0; k < 8; k\+\+\) if \(b->xowner\[k\]\) put\(b, a64_push_d\(XC_BASE \+ k\)\);\n}{}; s{    for \(int k = 7; k >= 0; k--\) if \(b->xowner\[k\]\) put\(b, a64_pop_d\(XC_BASE \+ k\)\);\n}{}'
+# shifts by a constant, in line
+mutate "in-line shr made arithmetic" \
+  's{if \(o->ext == 5\)      put\(b, a64_lsr_imm}{if (o->ext == 5)      put(b, a64_asr_imm}'
+mutate "in-line 32-bit shift done at 64" \
+  's{bool w = \(o->size == 4\);\n            if \(o->ext}{bool w = false;\n            if (o->ext}'
+mutate "in-line shift when its flags are read" \
+  's{if \(!o->by_cl && o->size != 1 && !o->fneed\) \{}{if (!o->by_cl && o->size != 1) \{}'
 mutate "setcc inverted" \
   's{o->cc = op2 & 0xF;}{o->cc = (op2 & 0xF) ^ 1;}'
 

@@ -160,6 +160,20 @@ static inline uint32_t a64_bfi(int d, int n, int lsb, int width) {
            ((uint32_t)(width - 1) << 10) | ((uint32_t)n << 5) | (uint32_t)d;
 }
 
+// Shifts by a constant, as the bitfield moves they are aliases of.
+//   lsl/lsr/asr Xd|Wd, Xn|Wn, #s     (0 < s < width)
+static inline uint32_t a64_lsl_imm(int d, int n, int s, bool w) {
+    int bits = w ? 32 : 64;
+    return (w ? 0x53000000u : 0xD3400000u) | ((uint32_t)((bits - s) % bits) << 16) |
+           ((uint32_t)(bits - 1 - s) << 10) | ((uint32_t)n << 5) | (uint32_t)d;
+}
+static inline uint32_t a64_lsr_imm(int d, int n, int s, bool w) {
+    return (w ? 0x53007C00u : 0xD340FC00u) | ((uint32_t)s << 16) | ((uint32_t)n << 5) | (uint32_t)d;
+}
+static inline uint32_t a64_asr_imm(int d, int n, int s, bool w) {
+    return (w ? 0x13007C00u : 0x9340FC00u) | ((uint32_t)s << 16) | ((uint32_t)n << 5) | (uint32_t)d;
+}
+
 // Sign extension, in both destination widths, for movsx.
 static inline uint32_t a64_sxt(int d, int n, int bits) {      // Xd <- sign(Wn)
     return 0x93400000u | ((uint32_t)(bits - 1) << 10) | ((uint32_t)n << 5) | (uint32_t)d;

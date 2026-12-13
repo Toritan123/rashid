@@ -97,10 +97,23 @@ compare() {
     fi
 
     if [ "$n_out" = "$r_out" ] && [ "$n" = "$r" ]; then
-        printf '  %-10s matches %s (exit %s)\n' "$name" "$src" "$n"
+        printf '  %-10s matches %s (exit %s)' "$name" "$src" "$n"
     else
         printf '  %-10s FAIL against %s: expected exit %s, got %s\n' "$name" "$src" "$n" "$r"
         diff <(printf '%s\n' "$n_out") <(printf '%s\n' "$r_out") | head -6
+        fail=1; return
+    fi
+
+    # Compiled as well. -J cannot vouch for everything compiled code does:
+    # it leaves native calls to the interpreter, since they cannot be run
+    # twice, so the compiled path into them is checked against the hardware
+    # here instead.
+    j_out=$("$BIN" -j "tests/$name.x86" 2>/dev/null); j=$?
+    if [ "$n_out" = "$j_out" ] && [ "$n" = "$j" ]; then
+        printf ', compiled too\n'
+    else
+        printf '\n  %-10s FAIL compiled, against %s: expected exit %s, got %s\n' "$name" "$src" "$n" "$j"
+        diff <(printf '%s\n' "$n_out") <(printf '%s\n' "$j_out") | head -6
         fail=1
     fi
 }

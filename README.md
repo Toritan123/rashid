@@ -804,6 +804,28 @@ exceed its width, and so do shifts by `cl`: a count of zero must leave even
 the destination untouched, and that is not yet checked against the hardware
 for a 32-bit register.
 
+#### Native calls from compiled code
+
+Every import is reached by a `call` into `__stubs`, whose entry is a
+`jmp [GOT]` to one of rashid's own stub addresses, where the interpreter
+makes the native call. Compiled code used to leave at the `call`; then the
+dispatcher failed to find a block for the stub entry, the interpreter ran
+the `jmp`, the dispatcher failed again on rashid's stub address, the
+interpreter made the call, and the dispatcher found the block after it.
+Now the `call` chains into the `__stubs` entry, compiled as a one-
+instruction block, and a jump or call through memory hands its target to
+the interpreter's own import routine — the same function the interpreter
+uses, split out of it for this — which makes the call there and then.
+`thunk` ran in 58% of the time it took before, side by side.
+
+-J leaves native calls to the interpreter, because it runs every block twice
+and native code cannot be run twice. So the compiled path into them is not
+something -J checks, and `tests/run.sh` now also runs every guest that makes
+native calls compiled, and compares what it prints with the hardware.
+`make jit-mutations` does the same, with -j and with -J, which catches a
+native call made twice under -J and one made and then made again by the
+interpreter — neither of which any register or memory comparison sees.
+
 #### What would move it further
 
 General registers in host registers too, `ret` through a return-address
@@ -814,7 +836,7 @@ separate change, because each needs its own mutations.
 #### Checking the checker
 
 A verifier that never fails proves nothing, so `make jit-mutations` breaks
-the compiler fifty ways on purpose — an index scale off by one,
+the compiler fifty-two ways on purpose — an index scale off by one,
 RIP-relative addresses measured from the wrong place, an inverted branch, a
 32-bit add done at 64 bits, a push that forgets to move `rsp`, a `cmp` that
 writes its result, `min` returning the wrong operand on NaN, the `le`
@@ -831,7 +853,9 @@ limit ignored, a block that counts one instruction too many, a chained
 branch that skips the target's prologue, waiting exits sent to the wrong
 block — seven for kept XMM lanes, described above, and three for in-line
 shifts: `shr` made arithmetic, a 32-bit shift done at 64, a shift made in
-line though its flags are read — and requires `-J` to catch
+line though its flags are read — and two for native calls, described above
+— and requires `-J`, or the comparison with the hardware where `-J` cannot
+see, to catch
 every one.
 
 Getting there turned up these, each a way a passing test was not evidence:

@@ -48,6 +48,7 @@ void     rsd_i_flags_inc(rsd_cpu *, uint64_t, uint64_t, uint64_t);
 void     rsd_i_flags_dec(rsd_cpu *, uint64_t, uint64_t, uint64_t);
 uint64_t rsd_i_shift(rsd_cpu *, uint64_t, uint64_t, uint64_t, uint64_t);
 void     rsd_i_wlog(rsd_cpu *, uint64_t, uint64_t, uint64_t);
+uint64_t rsd_i_import(rsd_cpu *, uint64_t);
 
 #define CPU A64_X19            // compiled code's only base register
 #define MAX_INSNS 48           // guest instructions per block
@@ -1125,6 +1126,17 @@ static void put_sse(buf *b, const insn *o, uint64_t rip) {
     b->full = true;
 }
 
+// Leave for the address in x0, reached through memory. If it is one of
+// rashid's import stubs the native call is made here, and the block leaves
+// for wherever that returns to.
+static void put_import_exit(buf *b) {
+    put(b, a64_mov(A64_X1, A64_X0));
+    put(b, a64_mov(A64_X0, CPU));
+    put_call(b, rsd_i_import);
+    put_fault_check(b);
+    put_leave(b);
+}
+
 static void put_insn(buf *b, const insn *o, uint64_t rip) {
     void *fl;
     switch (o->kind) {
@@ -1360,13 +1372,14 @@ static void put_insn(buf *b, const insn *o, uint64_t rip) {
         put_store(b, 8);
         if (o->mem) { put(b, a64_ldr(A64_X1, CPU, off_tmp(0))); put_load(b, 8); }
         else          put(b, a64_ldr(A64_X0, CPU, off_r(o->reg)));
-        put_leave(b);
+        put_import_exit(b);
         return;
 
     case K_JMPM:
-        if (o->mem) { put_set_rip(b, rip); put_ea(b, o); put_load(b, 8); }
+        put_set_rip(b, rip);
+        if (o->mem) { put_ea(b, o); put_load(b, 8); }
         else          put(b, a64_ldr(A64_X0, CPU, off_r(o->reg)));
-        put_leave(b);
+        put_import_exit(b);
         return;
     }
     b->full = true;
@@ -1508,8 +1521,10 @@ void *rsd_jit_lookup(rsd_jit *j, rsd_cpu *c, uint64_t rip) {
         ended = false;
         pc = at;
     }
-    // A single instruction is not worth the trip through the entry stub.
-    if (count < 2) {
+    // A single instruction is not worth the trip through the entry stub -
+    // except a jump through memory, which is what a __stubs entry is, and
+    // which a call chains straight into.
+    if (count < 2 && !(count == 1 && v[0].kind == K_JMPM)) {
         j->cache[s].tag = rip; j->cache[s].code = NULL; j->bailed++; return NULL;
     }
 

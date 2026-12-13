@@ -1231,6 +1231,42 @@ void rsd_guest_call(uint64_t index, rsd_callframe *f) {
     c->running = !faulted;
 }
 
+// The guest has arrived at one of rashid's import stubs: make the native call
+// it stands for, which also pops the return address into rip. Returns false
+// if rip is not a stub. Both engines come here.
+static bool run_import(rsd_cpu *c) {
+    int imp = rsd_stub_index(c->stubs, c->rip);
+    if (imp < 0) return false;
+    if (c->stubs->fns && c->stubs->fns[imp]) {
+        const rsd_vaspec *sp = c->stubs->va ? c->stubs->va[imp] : NULL;
+        int cb = c->stubs->cbarg ? c->stubs->cbarg[imp] : -1;
+        bool rc = c->stubs->objcrecv && c->stubs->objcrecv[imp];
+        if (sp) call_native_variadic(c, c->stubs->fns[imp], sp, rc);
+        else    call_native(c, c->stubs->fns[imp], cb, rc);
+        return true;
+    }
+    c->fault = "call into an import that has no thunk yet";
+    c->fault_rip = c->rip;
+    c->fault_import = imp;
+    c->running = false;
+    return true;
+}
+
+// Compiled code that jumps or calls through memory - which is how every
+// import is reached, through a jmp in __stubs - hands its target here, so
+// the native call is made without going back to the dispatcher and the
+// interpreter first. Returns where to continue. The stub counts as one
+// instruction, as it does when interpreted. Under -J the call is left to the
+// interpreter: a block is run twice to be checked, and native code cannot be
+// run twice.
+uint64_t rsd_i_import(rsd_cpu *c, uint64_t target) {
+    if (c->jit_check || rsd_stub_index(c->stubs, target) < 0) return target;
+    c->rip = target;
+    c->icount++;
+    run_import(c);
+    return c->rip;
+}
+
 static void step(rsd_cpu *c) {
     // These two land on addresses that are deliberately not ordinary guest
     // code, so they are recognised before the executable-memory check.
@@ -1244,22 +1280,7 @@ static void step(rsd_cpu *c) {
         return;
     }
 
-    int imp = rsd_stub_index(c->stubs, c->rip);
-    if (imp >= 0 && c->stubs->fns && c->stubs->fns[imp]) {
-        const rsd_vaspec *sp = c->stubs->va ? c->stubs->va[imp] : NULL;
-        int cb = c->stubs->cbarg ? c->stubs->cbarg[imp] : -1;
-        bool rc = c->stubs->objcrecv && c->stubs->objcrecv[imp];
-        if (sp) call_native_variadic(c, c->stubs->fns[imp], sp, rc);
-        else    call_native(c, c->stubs->fns[imp], cb, rc);
-        return;
-    }
-    if (imp >= 0) {
-        c->fault = "call into an import that has no thunk yet";
-        c->fault_rip = c->rip;
-        c->fault_import = imp;
-        c->running = false;
-        return;
-    }
+    if (run_import(c)) return;
 
     if (!rsd_as_ok(c->as, c->rip, 1, RSD_PROT_X)) {
         memfault(c, c->rip, why(c, c->rip, 1, "execute"));

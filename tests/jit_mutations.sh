@@ -9,7 +9,7 @@
 # date. That exact thing produced a misleading result while this was written.
 set -u
 cd "$(dirname "$0")/.."
-SRCS=(src/jit.c src/as.c)
+SRCS=(src/jit.c src/as.c src/cpu.c)
 # A mutation counts as caught if -J objects on any of these.
 GUESTS=("tests/jit.x86" "tests/jitsse.x86" "tests/jitint.x86" "tests/jitlane.x86" "tests/bench.x86 flt 2000"
         "tests/jitmem.x86 e" "tests/jitmem.x86 s" "tests/jitmem.x86 p")
@@ -45,6 +45,18 @@ check() {   # prints "agree", "disagree" or "crashed"
     if ! printf '%s' "$out" | grep -q "budget exhausted" || [ "${n:-0}" -gt 101000 ]; then
         echo disagree; return
     fi
+    # Nor can it see native calls, which it leaves to the interpreter because
+    # they cannot be run twice. What guests that make them print, compiled
+    # and checked, has to be what the hardware printed.
+    for g in native varargs callback objc; do
+        for m in -j -J; do
+            out=$(./rashid $m -n 0 "tests/$g.x86" 2>/dev/null); st=$?
+            if [ "$out" != "$(cat "tests/expected/$g.out")" ] ||
+               [ "$st" != "$(cat "tests/expected/$g.status")" ]; then
+                echo disagree; return
+            fi
+        done
+    done
     [ $crashed = yes ] && echo crashed || echo agree
 }
 
@@ -180,6 +192,11 @@ mutate "in-line 32-bit shift done at 64" \
   's{bool w = \(o->size == 4\);\n            if \(o->ext}{bool w = false;\n            if (o->ext}'
 mutate "in-line shift when its flags are read" \
   's{if \(!o->by_cl && o->size != 1 && !o->fneed\) \{}{if (!o->by_cl && o->size != 1) \{}'
+# calls into native code from compiled code
+mutate "native call made under -J too" \
+  's{if \(c->jit_check \|\| rsd_stub_index}{if (rsd_stub_index}' src/cpu.c
+mutate "native call leaves for the stub again" \
+  's{    run_import\(c\);\n    return c->rip;}{    run_import(c);\n    return target;}' src/cpu.c
 mutate "setcc inverted" \
   's{o->cc = op2 & 0xF;}{o->cc = (op2 & 0xF) ^ 1;}'
 
